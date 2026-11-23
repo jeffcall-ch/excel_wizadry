@@ -1,0 +1,7 @@
+# Valve_List_Rules: company data stays local; only code under src/ is versioned
+/*
+!/.gitignore
+!/src/
+/src/**
+!/src/**/
+!/src/**/*.py
