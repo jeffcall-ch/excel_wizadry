@@ -1,6 +1,6 @@
 ---
 name: project-schedule-cleaner
-description: Cleans uploaded XLSX project schedules for piping execution by keeping Activity ID, Activity Name, Start, and Finish visible; cleaning all Start and Finish dates; marking approved Piping, Hangers, and Valves milestones; filtering ALL to X; and returning a new workbook. Use when a user uploads a project schedule and asks to clean, simplify, filter, or extract relevant dates.
+description: Cleans uploaded XLSX project schedules for piping execution by keeping Activity ID, Activity Name, Start, and Finish visible; cleaning all Start and Finish dates; marking approved Piping, Hangers, Valves, and Additional Material milestones; filtering ALL to X; and returning a new workbook. Use when a user uploads a project schedule and asks to clean, simplify, filter, or extract relevant dates.
 ---
 
 # Project Schedule Cleaner
@@ -59,6 +59,7 @@ Insert immediately to the right of Finish, shifting later columns right:
 - Piping
 - Hangers
 - Valves
+- Additional Material
 - ALL
 
 If equivalent columns already exist, reuse and refresh them without creating duplicates.
@@ -123,6 +124,13 @@ Set `Valves = X` for confirmed matches to:
 - Lot General Piping Valves - DTS (T) [optional]
 - Lot General Piping Valves - DTS (S) [optional]
 
+### Additional Material
+Set `Additional Material = X` for the `Lot General Piping Additional Material`
+family using exactly the Valves procurement milestones above, including both
+optional DTS milestones. Do not mark Piping or Valves for this family.
+Plain `Shipment` is excluded, including saved manual marks; `Ready for Shipment`
+remains approved. Use the same green as Pipe Material.
+
 ### Shared classifications and guardrails
 - The three listed Lot General Piping Engineering milestones receive X in both Piping and Hangers.
 - `Lot 5 - Erection General Piping` is fixed. Do not generalize the lot number.
@@ -131,7 +139,7 @@ Set `Valves = X` for confirmed matches to:
 - If family and milestone are not both clear, leave blank and report the row as ambiguous.
 
 ### 7. Fill ALL
-Set `ALL = X` if Piping, Hangers, or Valves contains X. Otherwise leave ALL blank.
+Set `ALL = X` if Piping, Hangers, Valves, or Additional Material contains X. Otherwise leave ALL blank.
 
 Store confirmed and near-match activities in one editable status table keyed by
 unique Activity ID. Prefill discipline marks for confirmed matches; leave review
@@ -140,6 +148,8 @@ formula. Main schedule classification cells use exact-match VLOOKUP formulas by
 Activity ID, returning blanks for missing or unmarked entries. Preserve saved
 table marks before rebuilding generated views, including deliberately cleared
 marks. Reject duplicate IDs and invalid marks rather than silently selecting one.
+Upgrade older classification tables by moving Additional Material activities'
+saved Piping marks into the new Additional Material column, retaining cleared marks.
 Use conditional formatting for family colours and automatic Excel calculation.
 Users must reapply the schedule filter after changing marks to update visibility.
 
@@ -154,7 +164,7 @@ Users must reapply the schedule filter after changing marks to update visibility
 - Never overwrite the uploaded workbook.
 - Save as `<original filename without extension>_Piping_Filtered.xlsx` unless the user requests another name.
 - Reopen and validate the output.
-- Verify that Proposed date LS, Remarks LS, Piping, Hangers, Valves, ALL appear exactly once in that order immediately after Finish. Reuse existing LS columns without losing their entries when processing an annotated workbook.
+- Verify that Proposed date LS, Remarks LS, Piping, Hangers, Valves, Additional Material, ALL appear exactly once in that order immediately after Finish. Reuse existing LS columns without losing their entries when processing an annotated workbook.
 - Verify every discipline X produces ALL X, and ALL X never appears with all disciplines blank.
 - Verify the filter covers the complete schedule and is saved with ALL = X selected.
 - Verify the freeze pane is immediately below the header.
@@ -164,7 +174,7 @@ Users must reapply the schedule filter after changing marks to update visibility
 ## Completion response
 Return the created workbook and briefly report:
 - processed worksheet and detected header row;
-- Piping, Hangers, and Valves match counts;
+- Piping, Hangers, Valves, and Additional Material match counts;
 - ambiguous matches;
 - near matches to approved milestones within recognized families, with reasons and source/output row references; omit unrelated milestones, unrecognized families and family-only headings from Needs Review;
 - unresolved date cells;

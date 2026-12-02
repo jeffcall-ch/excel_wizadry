@@ -6,11 +6,15 @@ from copy import copy
 from datetime import date, datetime
 from difflib import SequenceMatcher
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
+import posixpath
 import re
 import textwrap
 import unicodedata
+from zipfile import ZipFile
+from xml.etree import ElementTree as ET
 
 import openpyxl
 import pandas as pd
@@ -23,7 +27,7 @@ from openpyxl.worksheet.filters import AutoFilter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 
-DISCIPLINES = ("Piping", "Hangers", "Valves", "ALL")
+DISCIPLINES = ("Piping", "Hangers", "Valves", "Additional Material", "ALL")
 LS_COLUMNS = ("Proposed date LS", "Remarks LS")
 STATUS_TITLE = "PTS MILESTONE STATUS"
 CALCULATOR_NAME = "_PTS_Weeks_Calculator"
@@ -31,6 +35,7 @@ LOOKUP_VERSION = "PTS classification lookup v1"
 COLOUR_FORMULA_PREFIX = 'AND(N("PTS classification")=0,'
 COLOURS = {
     "Lot General Piping Pipe Material": "FFE2F0D9",
+    "Lot General Piping Additional Material": "FFE2F0D9",
     "Lot General Piping Engineering": "FFD9EAF7",
     "Lot General Piping Hangers": "FFFCE4D6",
     "Lot General Piping Valves": "FFFFF2CC",
@@ -54,6 +59,7 @@ ERECTION = (
 )
 RULES = {
     "Lot General Piping Pipe Material": (PROCUREMENT, ("Piping",)),
+    "Lot General Piping Additional Material": (PROCUREMENT, ("Additional Material",)),
     "Lot General Piping Engineering": (ENGINEERING, ("Piping", "Hangers")),
     "Lot General Piping Hangers": (
         ("TSD / BANF RFQ", "Purchase Order", "Ready for Shipment",
@@ -76,12 +82,13 @@ MILESTONE_ALIASES = {
 IGNORED_MILESTONES = {
     "Lot General Piping Hangers": ("Shipment",),
     "Lot General Piping Pipe Material": ("Shipment",),
+    "Lot General Piping Additional Material": ("Shipment",),
     "Lot General Piping Valves": ("Shipment",),
 }
 CLASS_ALIASES = {
     "piping": "Piping", "pipe": "Piping", "pipes": "Piping",
     "hanger": "Hangers", "hangers": "Hangers", "valve": "Valves",
-    "valves": "Valves", "all": "ALL",
+    "valves": "Valves", "additional material": "Additional Material", "all": "ALL",
 }
 
 
@@ -166,16 +173,12 @@ def select_sheet(book, requested: str | None = None):
         return choices[0]
     if len(visible) == 1:
         return visible[0]
-    dated = []
-    for sheet in visible:
-        match = re.search(r"\d{1,2}[A-Za-z]{3}\d{4}", sheet.title)
-        if not match:
-            raise ValueError("Cannot identify latest visible worksheet; use --sheet")
-        dated.append((datetime.strptime(match.group(), "%d%b%Y"), sheet))
-    dated.sort(key=lambda item: item[0], reverse=True)
-    if not dated or (len(dated) > 1 and dated[0][0] == dated[1][0]):
-        raise ValueError("Latest visible worksheet is ambiguous; use --sheet")
-    return dated[0][1]
+    names = ", ".join(repr(sheet.title) for sheet in visible) or "(none)"
+    raise ValueError(
+        f"Expected exactly one visible data worksheet; found {len(visible)}: {names}. "
+        "Hidden sheets and generated PTS Status sheets are not data candidates. "
+        "Make only the intended data sheet visible, or select it explicitly with --sheet."
+    )
 
 
 def detect_headers(sheet) -> tuple[int, dict, dict]:
@@ -241,7 +244,7 @@ def relocate_columns(sheet, finish: int, classifications: dict, ls_columns: dict
     if any(column <= finish for column in relocated):
         raise ValueError("Classification or LS columns before Finish are not supported yet")
     mapping = {
-        column: column + (6 if column > finish else 0)
+        column: column + (len(LS_COLUMNS) + len(DISCIPLINES) if column > finish else 0)
         - sum(old < column for old in relocated)
         for column in range(1, sheet.max_column + 1) if column not in relocated
     }
@@ -311,7 +314,7 @@ def read_status_marks(book, schedule_title: str) -> dict | None:
     first_column, header, last_column, last_row = openpyxl.utils.range_boundaries(table.ref)
     headers = {status.cell(header, column).value: column
                for column in range(first_column, last_column + 1)}
-    if not {"Activity ID", *DISCIPLINES[:-1]}.issubset(headers):
+    if not {"Activity ID", "Piping", "Hangers", "Valves"}.issubset(headers):
         raise ValueError("PTS classification table headers changed")
     marks = {}
     for row in range(header + 1, last_row + 1):
@@ -323,11 +326,18 @@ def read_status_marks(book, schedule_title: str) -> dict | None:
             raise ValueError(f"Duplicate Activity ID in PTS Status: {code}")
         disciplines = []
         for name in DISCIPLINES[:-1]:
+            if name == "Additional Material" and name not in headers:
+                continue
             value = status.cell(row, headers[name]).value
             if value not in (None, "", "X", "x"):
                 raise ValueError(f"Invalid {name} mark for {code}: enter X or leave blank")
             if value in ("X", "x"):
                 disciplines.append(name)
+        if "Additional Material" not in headers and "Activity Name" in headers:
+            family = classify(status.cell(row, headers["Activity Name"]).value)["family"]
+            if family == "Lot General Piping Additional Material" and "Piping" in disciplines:
+                disciplines.remove("Piping")
+                disciplines.append("Additional Material")
         marks[key] = tuple(disciplines)
     return marks
 
@@ -339,10 +349,10 @@ def lookup_key(coordinate: str) -> str:
 
 def classification_formula(row: int, id_column: int, table_name: str, discipline: str) -> str:
     coordinate = f"${get_column_letter(id_column)}{row}"
-    table_range = f"{table_name}[[Activity ID]:[Valves]]"
+    table_range = f"{table_name}[[Activity ID]:[{DISCIPLINES[-2]}]]"
     if discipline == "ALL":
         checks = ",".join(f'VLOOKUP({lookup_key(coordinate)},{table_range},{index},FALSE)="X"'
-                          for index in (2, 3, 4))
+                          for index in range(2, len(DISCIPLINES) + 1))
         return f'=IF({coordinate}="","",IFERROR(IF(OR({checks}),"X",""),""))'
     index = DISCIPLINES.index(discipline) + 2
     lookup = f'VLOOKUP({lookup_key(coordinate)},{table_range},{index},FALSE)'
@@ -411,9 +421,12 @@ def remove_generated_views(book, sheet) -> None:
 
 def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
                         excluded: list) -> dict:
+    classification_headers = ["Activity Name", "Status", "Activity ID", *DISCIPLINES[:-1]]
+    status_width = len(classification_headers)
+    last_column = get_column_letter(status_width)
     status = book.create_sheet("PTS Status")
     status.sheet_view.showGridLines = False
-    status.merge_cells("A1:F1")
+    status.merge_cells(f"A1:{last_column}1")
     status["A1"] = STATUS_TITLE
     status["A1"].font = Font(name="Calibri", size=18, bold=True, color="FFFFFF")
     status["A1"].fill = PatternFill("solid", fgColor="244C45")
@@ -440,7 +453,8 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
         (f"NOT FOUND ({len(missing)})", ["Family / Milestone", "Discipline", "Requirement"],
          missing, "9C3030"),
     ):
-        status.merge_cells(start_row=row_number, start_column=1, end_row=row_number, end_column=6)
+        status.merge_cells(start_row=row_number, start_column=1, end_row=row_number,
+                           end_column=status_width)
         title_cell = status.cell(row_number, 1, title)
         title_cell.font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
         title_cell.fill = PatternFill("solid", fgColor=colour)
@@ -469,8 +483,7 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
         name="Calibri", size=12, bold=True, color="244C45")
     row_number += 1
     table_header = row_number
-    headers = ["Activity Name", "Status", "Activity ID", "Piping", "Hangers", "Valves"]
-    for column, name in enumerate(headers, 1):
+    for column, name in enumerate(classification_headers, 1):
         cell = status.cell(row_number, column, name)
         cell.font = Font(name="Calibri", bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="244C45")
@@ -485,7 +498,7 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
         state = ("Manual override" if item["manual"] else
                  "Confirmed")
         if not item["milestone"]:
-            state = (f'=IF(COUNTIF(D{row_number}:F{row_number},"X")>0,'
+            state = (f'=IF(COUNTIF(D{row_number}:{last_column}{row_number},"X")>0,'
                      '"Manually approved","NEEDS YOUR REVIEW")')
         entry = [schedule.cell(row, columns["Activity Name"]).value, state, code,
                  *["X" if name in item["disciplines"] else None for name in DISCIPLINES[:-1]]]
@@ -509,7 +522,7 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
     while any(table_name in other.tables for other in book):
         suffix += 1
         table_name = f"PTS_Classifications{suffix}"
-    table = Table(displayName=table_name, ref=f"A{table_header}:F{row_number}")
+    table = Table(displayName=table_name, ref=f"A{table_header}:{last_column}{row_number}")
     table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium4", showRowStripes=False)
     status.add_table(table)
     validation = DataValidation(type="list", formula1='"X"', allow_blank=True)
@@ -518,16 +531,17 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
     validation.showErrorMessage = True
     validation.errorStyle = "stop"
     status.add_data_validation(validation)
-    validation.add(f"D{table_header + 1}:F{row_number}")
+    validation.add(f"D{table_header + 1}:{last_column}{row_number}")
     status.conditional_formatting.add(
-        f"A{table_header + 1}:F{row_number}",
+        f"A{table_header + 1}:{last_column}{row_number}",
         FormulaRule(formula=[f'$B{table_header + 1}="NEEDS YOUR REVIEW"'],
                     fill=PatternFill("solid", fgColor="FFFFE699", bgColor="FFFFE699"),
                     font=Font(bold=True, color="FF9C3030")))
-    for column, width in zip("ABCDEF", (100, 27, 21, 12, 12, 12)):
-        status.column_dimensions[column].width = width
+    widths = (100, 27, 21, *(max(12, len(name) + 2) for name in DISCIPLINES[:-1]))
+    for column, width in enumerate(widths, 1):
+        status.column_dimensions[get_column_letter(column)].width = width
     status.freeze_panes = None
-    for row in status.iter_rows(min_row=1, max_row=row_number, max_col=6):
+    for row in status.iter_rows(min_row=1, max_row=row_number, max_col=status_width):
         height = 15
         for cell in row:
             if cell.value is None:
@@ -543,7 +557,7 @@ def create_status_sheet(book, schedule, decisions: pd.Series, columns: dict,
     status.page_setup.paperSize = status.PAPERSIZE_A3
     status.page_setup.fitToWidth = 1
     status.page_setup.fitToHeight = 0
-    status.print_area = f"A1:F{row_number}"
+    status.print_area = f"A1:{last_column}{row_number}"
     return {"worksheet": status.title, "missing": [entry[0] for entry in missing],
             "found": len(found), "excluded": len(excluded), "table": table_name,
             "header_row": table_header, "last_row": row_number}
@@ -626,6 +640,94 @@ def create_week_calculator(book, sheet, last_row: int, columns: dict) -> dict:
                    "result": shifted.coordinate, "formula": shifted.value}}
 
 
+def load_schedule_workbook(path: Path, requested: str | None = None):
+    """Load only the visible schedule and its saved classification marks."""
+    manifest = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    try:
+        selected = select_sheet(manifest, requested).title
+        retained = {selected} | {
+            sheet.title for sheet in manifest
+            if sheet["A1"].value == STATUS_TITLE and sheet["B2"].value == selected
+        }
+    finally:
+        manifest.close()
+    empty_row = re.compile(
+        rb'<row\s+(?:(?:r|spans|(?:[A-Za-z_][\w.-]*:)?dyDescent)="[^"]*"\s*)+'
+        rb'(?:/>|>\s*</row>)'
+    )
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    buffer = BytesIO()
+    with ZipFile(path) as source, ZipFile(buffer, "w") as cleaned:
+        workbook = ET.fromstring(source.read("xl/workbook.xml"))
+        relationships = ET.fromstring(source.read("xl/_rels/workbook.xml.rels"))
+        targets = {
+            rel.get("Id"): posixpath.normpath(
+                posixpath.join("xl", rel.get("Target").lstrip("/"))
+                if not rel.get("Target").startswith("/") else rel.get("Target").lstrip("/")
+            )
+            for rel in relationships
+        }
+        sheets = workbook.find(f"{{{ns}}}sheets")
+        kept_parts = set()
+        selected_part = None
+        new_indices = {}
+        for index, sheet in enumerate(list(sheets)):
+            if sheet.get("name") in retained:
+                new_indices[index] = len(kept_parts)
+                part = targets[sheet.get(f"{{{rel_ns}}}id")]
+                kept_parts.add(part)
+                if sheet.get("name") == selected:
+                    selected_part = part
+            else:
+                sheets.remove(sheet)
+        caches = workbook.find(f"{{{ns}}}pivotCaches")
+        if caches is not None:
+            workbook.remove(caches)
+        defined_names = workbook.find(f"{{{ns}}}definedNames")
+        if defined_names is not None:
+            for name in list(defined_names):
+                local = name.get("localSheetId")
+                if local is not None:
+                    if int(local) not in new_indices:
+                        defined_names.remove(name)
+                    else:
+                        name.set("localSheetId", str(new_indices[int(local)]))
+        for relationship in list(relationships):
+            kind = relationship.get("Type").rsplit("/", 1)[-1]
+            if kind == "pivotCacheDefinition" or (
+                    kind == "worksheet" and targets[relationship.get("Id")] not in kept_parts):
+                relationships.remove(relationship)
+        for entry in source.infolist():
+            if entry.filename.startswith(("xl/pivotCache/", "xl/pivotTables/")):
+                continue
+            if (entry.filename.startswith("xl/worksheets/")
+                    and "/_rels/" not in entry.filename and entry.filename not in kept_parts):
+                continue
+            contents = source.read(entry)
+            if entry.filename == "xl/workbook.xml":
+                contents = ET.tostring(workbook)
+            elif entry.filename == "xl/_rels/workbook.xml.rels":
+                contents = ET.tostring(relationships)
+            elif entry.filename in kept_parts:
+                # Heights, styles, visibility and all other row settings remain intact.
+                contents = empty_row.sub(b"", contents)
+                if entry.filename == selected_part:
+                    worksheet = ET.fromstring(contents)
+                    if worksheet.find(f"{{{ns}}}pivotParts") is not None:
+                        raise ValueError(
+                            f"Visible data worksheet {selected!r} contains a pivot table; "
+                            "select a plain schedule worksheet instead."
+                        )
+                    tables = worksheet.find(f"{{{ns}}}tableParts")
+                    if tables is not None:
+                        worksheet.remove(tables)
+                    contents = ET.tostring(worksheet)
+            cleaned.writestr(entry, contents)
+    buffer.seek(0)
+    return openpyxl.load_workbook(buffer, keep_vba=path.suffix.lower() == ".xlsm")
+
+
 def process_workbook(path: Path, requested: str | None = None,
                      overwrite: bool = False) -> dict:
     if path.suffix.lower() not in (".xlsx", ".xlsm"):
@@ -635,11 +737,11 @@ def process_workbook(path: Path, requested: str | None = None,
     if not overwrite and (output.exists() or report_path.exists()):
         raise FileExistsError(f"Output already exists: {output}; use --overwrite")
     source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-    book = openpyxl.load_workbook(path, keep_vba=path.suffix.lower() == ".xlsm")
+    book = load_schedule_workbook(path, requested)
     sheet = select_sheet(book, requested)
     saved_marks = read_status_marks(book, sheet.title)
     if saved_marks is None and output.exists():
-        previous = openpyxl.load_workbook(output)
+        previous = load_schedule_workbook(output, sheet.title)
         try:
             saved_marks = read_status_marks(previous, sheet.title)
         finally:
@@ -660,20 +762,24 @@ def process_workbook(path: Path, requested: str | None = None,
     dated_rows = pd.Series(False, index=frame.index)
     for name in ("Start", "Finish"):
         dated_rows |= frame[columns[name]].map(activity_code).str.strip().ne("")
-    decisions = frame[columns["Activity Name"]].where(dated_rows, "").fillna("").map(classify)
-    validate_activity_ids(frame.loc[dated_rows, columns["Activity ID"]])
+    described_rows = frame[columns["Activity Name"]].map(activity_code).str.strip().ne("")
+    activity_rows = dated_rows & described_rows
+    decisions = frame[columns["Activity Name"]].where(activity_rows, "").fillna("").map(classify)
+    validate_activity_ids(frame.loc[activity_rows, columns["Activity ID"]])
     for row, decision in decisions.items():
-        decision["undated"] = not dated_rows.at[row]
+        decision["skipped"] = not activity_rows.at[row]
         code = activity_code(frame.at[row, columns["Activity ID"]]).casefold()
         automatic = decision["disciplines"]
-        decision["disciplines"] = (automatic if decision.get("ignored") or decision["undated"]
+        decision["disciplines"] = (automatic if decision.get("ignored") or decision["skipped"]
                                    else saved_marks.get(code, automatic))
         decision["manual"] = decision["disciplines"] != automatic
     report = {"source": str(path), "output": str(output), "worksheet": sheet.title,
               "header_row": header, "counts": {}, "ambiguous": [], "unresolved_dates": [],
               "manual_differences": [], "missing_milestones": [], "excluded": [],
-              "colours": COLOURS, "overrides": ["Latest visible worksheet", "_LS filename suffix"]}
+              "colours": COLOURS, "overrides": ["Selected visible data worksheet only", "_LS filename suffix"],
+              "output_scope": "Selected data sheet and generated PTS Status only; source unchanged"}
     report["skipped_undated_rows"] = int((~dated_rows).sum())
+    report["skipped_missing_description_rows"] = int((~described_rows).sum())
     for row_number, decision in decisions.items():
         identity = {"row": row_number,
                     "activity_id": activity_code(frame.at[row_number, columns["Activity ID"]]),
@@ -706,7 +812,7 @@ def process_workbook(path: Path, requested: str | None = None,
         cell = sheet.cell(header, column, name)
         cell._style = copy(sheet.cell(header, columns["Activity Name"])._style)
         cell.alignment = Alignment(horizontal="center")
-        sheet.column_dimensions[get_column_letter(column)].width = 12
+        sheet.column_dimensions[get_column_letter(column)].width = max(12, len(name) + 2)
     sheet.column_dimensions[get_column_letter(ls_columns["Proposed date LS"])].width = 20
     sheet.column_dimensions[get_column_letter(ls_columns["Remarks LS"])].width = 45
     visible_columns = set(columns.values()) | set(ls_columns.values()) | set(classification_columns.values())
@@ -775,7 +881,7 @@ def process_workbook(path: Path, requested: str | None = None,
     table_name = report["status"]["table"]
     for row, decision in decisions.items():
         for name, column in classification_columns.items():
-            sheet.cell(row, column).value = (None if decision["undated"] else
+            sheet.cell(row, column).value = (None if decision["skipped"] else
                 classification_formula(row, columns["Activity ID"], table_name, name))
     for family, colour in COLOURS.items():
         family_rows = [row for row, item in decisions.items() if item["family"] == family]
@@ -821,7 +927,7 @@ def process_workbook(path: Path, requested: str | None = None,
                     or result.cell(row_number, ls_columns["Remarks LS"]).number_format != "@"):
                     raise ValueError(f"LS columns formatting validation failed at row {row_number}")
                 for name, column in classification_columns.items():
-                    expected = (None if decision["undated"] else
+                    expected = (None if decision["skipped"] else
                         classification_formula(row_number, columns["Activity ID"], table_name, name))
                     if result.cell(row_number, column).value != expected:
                         raise ValueError(f"Classification validation failed at row {row_number}")
@@ -935,7 +1041,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--inspect", action="store_true")
-    parser.add_argument("--sheet", help="Explicit visible worksheet if date detection is ambiguous")
+    parser.add_argument("--sheet", help="Explicit visible data worksheet if several are visible")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing LS outputs only")
     args = parser.parse_args()
     files = args.files or sorted(path for path in Path(__file__).parent.glob("*.xls*")
@@ -946,7 +1052,12 @@ def main() -> None:
         if args.inspect:
             inspect_workbook(path)
         else:
-            report = process_workbook(path, args.sheet, args.overwrite)
+            print(f"Processing {path.name}: visible data sheet only; source will not be changed.",
+                  flush=True)
+            try:
+                report = process_workbook(path, args.sheet, args.overwrite)
+            except (ValueError, OSError) as error:
+                parser.exit(1, f"ERROR: PTS highlighter could not process {path.name}: {error}\n")
             print(json.dumps({key: report[key] for key in (
                 "output", "worksheet", "header_row", "counts", "missing_milestones")}, indent=2))
             print(f"Ambiguous: {len(report['ambiguous'])}; unresolved dates: "

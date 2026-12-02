@@ -229,3 +229,9 @@ cython_debug/
 .cursorindexingignore
 # FileExplorer generated deployment artifacts
 FileExplorer/artifacts/
+.agent_runs/
+# Generated PTS reports can contain project data
+/PTS_highlighter/**/*.report.json
+# Local engineering notes and transcripts (company data)
+/material.java
+/ok.java

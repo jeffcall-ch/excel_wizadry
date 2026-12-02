@@ -1,9 +1,14 @@
 """Focused classification and workbook preservation checks."""
 
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 import openpyxl
 
@@ -13,13 +18,118 @@ from pts_highlighter import (
     activity_code, validate_activity_ids,
     classification_formula, read_status_marks,
     STATUS_TITLE, LOOKUP_VERSION,
+    load_schedule_workbook,
 )
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_loading_ignores_only_unformatted_empty_rows(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "sparse.xlsx"
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.append(["Activity ID", "Activity Name", "Start", "Finish"])
+            sheet.append(["ENG1", "Lot General Piping Engineering - Purchase Order",
+                          None, datetime(2026, 10, 1)])
+            for row in (3, 1000, 1048576):
+                sheet.row_dimensions[row]
+            sheet.row_dimensions[20].height = 30
+            sheet.row_dimensions[21].hidden = True
+            sheet["B22"].comment = openpyxl.comments.Comment("Keep me", "Reviewer")
+            sheet["B23"].fill = openpyxl.styles.PatternFill("solid", fgColor="FFFF00")
+            other = book.create_sheet("History")
+            other.sheet_state = "hidden"
+            other["A1"] = "Preserved"
+            other.row_dimensions[10].height = 25
+            book.save(source)
+            book.close()
+            original = source.read_bytes()
+
+            check = load_schedule_workbook(source)
+            result = check.active
+            for row in (3, 1000, 1048576):
+                self.assertNotIn(row, result.row_dimensions)
+            self.assertEqual(result["A2"].value, "ENG1")
+            self.assertEqual(result.row_dimensions[20].height, 30)
+            self.assertTrue(result.row_dimensions[21].hidden)
+            self.assertEqual(result["B22"].comment.text, "Keep me")
+            self.assertEqual(result["B23"].fill.fgColor.rgb, "00FFFF00")
+            self.assertNotIn("History", check.sheetnames)
+            check.close()
+            self.assertEqual(source.read_bytes(), original)
+            report = process_workbook(source)
+            self.assertTrue(report["validated"])
+            self.assertEqual(report["counts"]["ALL"], 1)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_hidden_pivot_cache_is_not_loaded_and_source_table_becomes_range(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "pivots.xlsx"
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.append(["Activity ID", "Activity Name", "Start", "Finish"])
+            sheet.append(["ENG1", "Lot General Piping Engineering - Purchase Order",
+                          None, datetime(2026, 10, 1)])
+            sheet.add_table(openpyxl.worksheet.table.Table(
+                displayName="SourceSchedule", ref="A1:D2"))
+            book.create_sheet("Hidden pivot").sheet_state = "veryHidden"
+            book.save(source)
+            book.close()
+            ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            package_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+            buffer = BytesIO()
+            with ZipFile(source) as original, ZipFile(buffer, "w") as modified:
+                for entry in original.infolist():
+                    contents = original.read(entry)
+                    if entry.filename == "xl/workbook.xml":
+                        root = ET.fromstring(contents)
+                        caches = ET.SubElement(root, f"{{{ns}}}pivotCaches")
+                        ET.SubElement(caches, f"{{{ns}}}pivotCache",
+                                      {"cacheId": "1", f"{{{rel_ns}}}id": "testCache"})
+                        contents = ET.tostring(root)
+                    elif entry.filename == "xl/_rels/workbook.xml.rels":
+                        root = ET.fromstring(contents)
+                        ET.SubElement(root, f"{{{package_ns}}}Relationship", {
+                            "Id": "testCache", "Type": f"{rel_ns}/pivotCacheDefinition",
+                            "Target": "pivotCache/pivotCacheDefinition1.xml"})
+                        contents = ET.tostring(root)
+                    modified.writestr(entry, contents)
+                modified.writestr("xl/pivotCache/pivotCacheDefinition1.xml",
+                                  b"Must never be parsed")
+            source.write_bytes(buffer.getvalue())
+            original_bytes = source.read_bytes()
+            report = process_workbook(source)
+            self.assertTrue(report["validated"])
+            check = openpyxl.load_workbook(report["output"])
+            self.assertEqual(check.sheetnames, ["Sheet", report["status"]["worksheet"]])
+            self.assertFalse(check.active.tables)
+            self.assertEqual(check.active["A2"].value, "ENG1")
+            check.close()
+            self.assertEqual(source.read_bytes(), original_bytes)
+
+    def test_ambiguous_cli_reports_sheet_names_and_fails(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "ambiguous.xlsx"
+            book = openpyxl.Workbook()
+            book.active.title = "Data One"
+            book.create_sheet("Data Two")
+            book.save(source)
+            book.close()
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("pts_highlighter.py")),
+                 str(source)], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ERROR: PTS highlighter", result.stderr)
+            self.assertIn("exactly one visible data worksheet; found 2", result.stderr)
+            self.assertIn("'Data One', 'Data Two'", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(source.with_name("ambiguous_LS.xlsx").exists())
+
     def test_shipment_is_not_needed(self):
         for family, discipline in (("Lot General Piping Hangers", "Hangers"),
                                    ("Lot General Piping Pipe Material", "Piping"),
+                                   ("Lot General Piping Additional Material", "Additional Material"),
                                    ("Lot General Piping Valves", "Valves")):
             with self.subTest(family=family), TemporaryDirectory() as directory:
                 self.check_shipment_excluded(family, discipline, directory)
@@ -40,15 +150,18 @@ class ScheduleTests(unittest.TestCase):
         status = book.create_sheet("PTS Status")
         status["A1"], status["B2"], status["C2"] = STATUS_TITLE, sheet.title, LOOKUP_VERSION
         for column, name in enumerate(
-                ("Activity Name", "Status", "Activity ID", "Piping", "Hangers", "Valves"), 1):
+                ("Activity Name", "Status", "Activity ID", "Piping", "Hangers", "Valves",
+                 "Additional Material"), 1):
             status.cell(4, column, name)
         status["C5"] = "SHIP"
-        status.cell(5, {"Piping": 4, "Hangers": 5, "Valves": 6}[discipline], "X")
-        status.add_table(openpyxl.worksheet.table.Table(displayName="OldMarks", ref="A4:F5"))
+        status.cell(5, {"Piping": 4, "Hangers": 5, "Valves": 6,
+                        "Additional Material": 7}[discipline], "X")
+        status.add_table(openpyxl.worksheet.table.Table(displayName="OldMarks", ref="A4:G5"))
         book.save(source)
         book.close()
         report = process_workbook(source)
-        expected_counts = {"Piping": 0, "Hangers": 0, "Valves": 0, "ALL": 1}
+        expected_counts = {"Piping": 0, "Hangers": 0, "Valves": 0,
+                           "Additional Material": 0, "ALL": 1}
         expected_counts[discipline] = 1
         self.assertEqual(report["counts"], expected_counts)
         self.assertEqual(report["excluded"], [])
@@ -66,6 +179,72 @@ class ScheduleTests(unittest.TestCase):
             with self.subTest(values=values):
                 with self.assertRaisesRegex(ValueError, "Duplicate Activity ID"):
                     validate_activity_ids(values)
+
+    def test_additional_material_column_migrates_legacy_marks_and_preserves_ls(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "legacy.xlsx"
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.title = "Schedule"
+            sheet.append(["Activity ID", "Activity Name", "Start", "Finish",
+                          "Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves", "ALL"])
+            additional = "Lot General Piping Additional Material - Purchase Order"
+            piping = "Lot General Piping Pipe Material - Purchase Order"
+            proposed = datetime(2026, 12, 1)
+            sheet.append(["ADD", additional, None, datetime(2026, 10, 2),
+                          proposed, "Keep this remark", "X", None, None, "X"])
+            sheet.append(["CLEAR", additional, None, datetime(2026, 10, 1)])
+            sheet.append(["PIPE", piping, None, datetime(2026, 10, 3)])
+            status = book.create_sheet("PTS Status")
+            status["A1"], status["B2"], status["C2"] = STATUS_TITLE, sheet.title, LOOKUP_VERSION
+            for row, values in enumerate((
+                ["Activity Name", "Status", "Activity ID", "Piping", "Hangers", "Valves"],
+                [additional, "Confirmed", "ADD", "X", None, None],
+                [additional, "Confirmed", "CLEAR", None, None, None],
+                [piping, "Confirmed", "PIPE", "X", None, None],
+            ), 4):
+                for column, value in enumerate(values, 1):
+                    status.cell(row, column, value)
+            status.add_table(openpyxl.worksheet.table.Table(
+                displayName="LegacyMarks", ref="A4:F7"))
+            book.save(source)
+            book.close()
+            report = process_workbook(source)
+            self.assertEqual(report["counts"], {
+                "Piping": 1, "Hangers": 0, "Valves": 0, "Additional Material": 1, "ALL": 2})
+            check = openpyxl.load_workbook(report["output"])
+            result = check.active
+            self.assertEqual([result.cell(1, column).value for column in range(5, 12)],
+                             ["Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves",
+                              "Additional Material", "ALL"])
+            rows = {result.cell(row, 1).value: row for row in range(2, 5)}
+            self.assertEqual(result.cell(rows["ADD"], 5).value, proposed)
+            self.assertEqual(result.cell(rows["ADD"], 6).value, "Keep this remark")
+            self.assertFalse(result.column_dimensions["J"].hidden)
+            self.assertTrue(result.row_dimensions[rows["CLEAR"]].hidden)
+            self.assertEqual(read_status_marks(check, "Schedule"), {
+                "add": ("Additional Material",), "clear": (), "pipe": ("Piping",)})
+            for column in (10, 11):
+                self.assertIn("[Additional Material]],5,FALSE)",
+                              result.cell(rows["ADD"], column).value)
+            self.assertEqual(result.auto_filter.filterColumn[0].colId, 10)
+            status = check[report["status"]["worksheet"]]
+            mark_row = next(row for row in range(report["status"]["header_row"] + 1,
+                                                report["status"]["last_row"] + 1)
+                            if status.cell(row, 3).value == "ADD")
+            self.assertEqual(status.cell(mark_row, 7).value, "X")
+            self.assertIn(f"G{mark_row}", status.data_validations.dataValidation[0].sqref)
+            status.cell(mark_row, 7).value = None
+            check.save(report["output"])
+            check.close()
+            repeated = process_workbook(Path(report["output"]))
+            self.assertEqual(repeated["counts"]["Additional Material"], 0)
+            self.assertEqual(repeated["counts"]["Piping"], 1)
+            check = openpyxl.load_workbook(repeated["output"])
+            self.assertEqual([cell.value for cell in check.active[1]].count("Additional Material"), 1)
+            self.assertEqual(check.active.cell(rows["ADD"], 5).value, proposed)
+            self.assertEqual(check.active.cell(rows["ADD"], 6).value, "Keep this remark")
+            check.close()
 
     def test_undated_headers_are_preserved_and_skipped(self):
         with TemporaryDirectory() as directory:
@@ -85,7 +264,8 @@ class ScheduleTests(unittest.TestCase):
             report = process_workbook(source)
             self.assertTrue(report["validated"])
             self.assertEqual(report["skipped_undated_rows"], 3)
-            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 1, "Valves": 1, "ALL": 2})
+            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 1, "Valves": 1,
+                                                "Additional Material": 0, "ALL": 2})
             check = openpyxl.load_workbook(report["output"])
             result = check.active
             preserved = [row for row in range(2, 7)
@@ -94,7 +274,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(len(preserved), 3)
             for row in preserved:
                 self.assertTrue(result.row_dimensions[row].hidden)
-                for column in range(7, 11):
+                for column in range(7, 12):
                     self.assertIsNone(result.cell(row, column).value)
             self.assertEqual(read_status_marks(check, "Schedule"),
                              {"eng1": ("Piping", "Hangers"), "val1": ("Valves",)})
@@ -106,6 +286,58 @@ class ScheduleTests(unittest.TestCase):
             book.close()
             with self.assertRaisesRegex(ValueError, "Duplicate Activity ID: eng1"):
                 process_workbook(source, overwrite=True)
+
+    def test_missing_descriptions_are_skipped_even_with_dates(self):
+        for description, start, finish in (
+            (None, None, datetime(2026, 10, 1)),
+            ("", datetime(2026, 10, 1), None),
+            (" \t\u00a0 ", datetime(2026, 10, 1), datetime(2026, 10, 2)),
+        ):
+            with self.subTest(description=description), TemporaryDirectory() as directory:
+                source = Path(directory) / "schedule.xlsx"
+                book = openpyxl.Workbook()
+                sheet = book.active
+                sheet.title = "Schedule"
+                sheet.append(["Activity ID", "Activity Description", "Start", "Finish"])
+                sheet.append(["ENG1", description, start, finish])
+                sheet.append(["EMPTY", description, start, finish])
+                sheet.append(["ENG1", "Lot General Piping Engineering - Purchase Order",
+                              None, datetime(2026, 10, 3)])
+                status = book.create_sheet("PTS Status")
+                status["A1"], status["B2"], status["C2"] = STATUS_TITLE, sheet.title, LOOKUP_VERSION
+                status.append(["Activity ID", "Piping", "Hangers", "Valves"])
+                status.append(["ENG1", "X", "X", None])
+                status.append(["EMPTY", None, None, "X"])
+                status.add_table(openpyxl.worksheet.table.Table(
+                    displayName="OldMarks", ref="A3:D5"))
+                book.save(source)
+                book.close()
+
+                report = process_workbook(source)
+                self.assertTrue(report["validated"])
+                self.assertEqual(report["counts"],
+                                 {"Piping": 1, "Hangers": 1, "Valves": 0,
+                                  "Additional Material": 0, "ALL": 1})
+                self.assertEqual(report["skipped_undated_rows"], 0)
+                self.assertEqual(report["skipped_missing_description_rows"], 2)
+                check = openpyxl.load_workbook(report["output"])
+                result = check.active
+                skipped = [row for row in range(2, 5)
+                           if result.cell(row, 2).value == (description or None)]
+                self.assertEqual(len(skipped), 2)
+                for row in skipped:
+                    self.assertTrue(result.row_dimensions[row].hidden)
+                    self.assertEqual(result.cell(row, 2).value, description or None)
+                    self.assertEqual(result.cell(row, 3).value, start)
+                    self.assertEqual(result.cell(row, 4).value, finish)
+                    for column in range(7, 12):
+                        self.assertIsNone(result.cell(row, column).value)
+                self.assertEqual(read_status_marks(check, "Schedule"),
+                                 {"eng1": ("Piping", "Hangers")})
+                check.close()
+                repeated = process_workbook(Path(report["output"]))
+                self.assertEqual(repeated["counts"], report["counts"])
+                self.assertEqual(repeated["skipped_missing_description_rows"], 2)
 
     def test_budapest_purchase_orders(self):
         engineering = classify("Lot General Piping Engineering - Purchase Order")
@@ -159,6 +391,9 @@ class ScheduleTests(unittest.TestCase):
             "Lot 6 - Erection General Piping - BOQ 1 (Doc's for RfQ) - Issued from Engineering",
             "Other Lot - Purchase Order",
             "Lot General Piping Valves - Purchase Order Cancelled",
+            "Lot General Piping Additional Material",
+            "Lot General Piping Additional Material - Purchase Order Cancelled",
+            "Lot General Piping Additional Material - Unrelated Activity",
         ):
             with self.subTest(name=name):
                 self.assertFalse(classify(name)["disciplines"])
@@ -177,15 +412,25 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(clean_date(text), (text, False))
         self.assertEqual(clean_date(None), (None, True))
 
-    def test_latest_visible(self):
+    def test_exactly_one_visible_data_sheet(self):
         book = openpyxl.Workbook()
         book.active.title = "DD25Jul2026 Update"
-        book.create_sheet("DD25Sep2026 Update")
         book.create_sheet("DD25Dec2026 Update").sheet_state = "hidden"
-        self.assertEqual(select_sheet(book).title, "DD25Sep2026 Update")
-        book.create_sheet("Unknown")
-        with self.assertRaises(ValueError):
+        book.create_sheet("Very hidden").sheet_state = "veryHidden"
+        status = book.create_sheet("PTS Status")
+        status["A1"] = STATUS_TITLE
+        self.assertEqual(select_sheet(book).title, "DD25Jul2026 Update")
+        book.create_sheet("DD25Sep2026 Update")
+        with self.assertRaisesRegex(ValueError, "exactly one visible data worksheet; found 2"):
             select_sheet(book)
+        self.assertEqual(select_sheet(book, "DD25Sep2026 Update").title, "DD25Sep2026 Update")
+        with self.assertRaisesRegex(ValueError, "Visible worksheet not found"):
+            select_sheet(book, "Very hidden")
+        book["DD25Jul2026 Update"].sheet_state = "hidden"
+        book["DD25Sep2026 Update"].sheet_state = "hidden"
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            select_sheet(book)
+        book.close()
 
     def test_processing_and_repeat_run(self):
         with TemporaryDirectory() as directory:
@@ -208,20 +453,22 @@ class ScheduleTests(unittest.TestCase):
             book.save(source)
             report = process_workbook(source)
             self.assertTrue(report["validated"])
-            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 1, "Valves": 1, "ALL": 2})
+            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 1, "Valves": 1,
+                                                "Additional Material": 0, "ALL": 2})
             self.assertEqual(len(report["unresolved_dates"]), 1)
             output = Path(report["output"])
             check = openpyxl.load_workbook(output)
             result = check.active
-            self.assertEqual([result.cell(2, column).value for column in range(6, 12)],
-                             ["Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves", "ALL"])
+            self.assertEqual([result.cell(2, column).value for column in range(6, 13)],
+                             ["Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves",
+                              "Additional Material", "ALL"])
             for row in range(3, 6):
                 self.assertIsNone(result.cell(row, 6).value)
                 self.assertIsNone(result.cell(row, 7).value)
                 self.assertEqual(result.cell(row, 6).number_format, "DD.MM.YYYY")
                 self.assertEqual(result.cell(row, 7).number_format, "@")
                 self.assertTrue(result.cell(row, 7).alignment.wrap_text)
-            self.assertEqual(result.auto_filter.filterColumn[0].colId, 10)
+            self.assertEqual(result.auto_filter.filterColumn[0].colId, 11)
             self.assertEqual([result.cell(row, 1).value for row in range(3, 6)],
                              ["BAD1", "VAL1", "ENG1"])
             self.assertEqual(result["C5"].value, "baseline unchanged")
@@ -233,10 +480,10 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(len(colour_rules), 3)
             self.assertIn(COLOURS["Lot General Piping Engineering"],
                           [rule.dxf.fill.fgColor.rgb for rule in colour_rules])
-            self.assertEqual(check["Archive"].sheet_state, "hidden")
-            self.assertEqual(result.cell(5, 16376).fill.fgColor.rgb, "FFEEEEEE")
+            self.assertNotIn("Archive", check.sheetnames)
+            self.assertEqual(result.cell(5, 16377).fill.fgColor.rgb, "FFEEEEEE")
             status = check[report["status"]["worksheet"]]
-            self.assertEqual(status["A4"].value, "NOT FOUND (27)")
+            self.assertEqual(status["A4"].value, "NOT FOUND (36)")
             missing = report["status"]["missing"]
             self.assertIn("Lot General Piping Pipe Material - DTS (S)", missing)
             self.assertEqual([status.cell(row, 1).value for row in range(6, 6 + len(missing))], missing)
@@ -279,8 +526,9 @@ class ScheduleTests(unittest.TestCase):
             repeated = openpyxl.load_workbook(second["output"])
             self.assertEqual(repeated.active["F5"].value, datetime(2026, 11, 3))
             self.assertEqual(repeated.active["G5"].value, "Proposed sequence\nAwaiting confirmation")
-            self.assertEqual([repeated.active.cell(2, column).value for column in range(6, 12)],
-                             ["Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves", "ALL"])
+            self.assertEqual([repeated.active.cell(2, column).value for column in range(6, 13)],
+                             ["Proposed date LS", "Remarks LS", "Piping", "Hangers", "Valves",
+                              "Additional Material", "ALL"])
             repeated.close()
 
     def test_budapest_processing_and_exclusion_review(self):
@@ -305,7 +553,8 @@ class ScheduleTests(unittest.TestCase):
             book.close()
             report = process_workbook(source)
             self.assertTrue(report["validated"])
-            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 2, "Valves": 0, "ALL": 2})
+            self.assertEqual(report["counts"], {"Piping": 1, "Hangers": 2, "Valves": 0,
+                                                "Additional Material": 1, "ALL": 3})
             self.assertNotIn("Lot General Piping Hangers - Purchase Order", report["missing_milestones"])
             excluded = {item["activity_id"]: item for item in report["excluded"]}
             self.assertEqual(set(excluded), {"CANCEL", "BOQ1"})
@@ -318,10 +567,14 @@ class ScheduleTests(unittest.TestCase):
             first = report["status"]["header_row"] + 1
             last = report["status"]["last_row"]
             lookup_rows = {status.cell(row, 3).value: row for row in range(first, last + 1)}
-            self.assertEqual(set(lookup_rows), {"ENGPO", "HANGPO", "CANCEL", "BOQ1"})
-            self.assertEqual([status.cell(first - 1, column).value for column in range(1, 7)],
-                             ["Activity Name", "Status", "Activity ID", "Piping", "Hangers", "Valves"])
-            self.assertEqual(status.max_column, 6)
+            self.assertEqual(set(lookup_rows), {"ENGPO", "HANGPO", "OTHER", "CANCEL", "BOQ1"})
+            self.assertIsNone(status.cell(lookup_rows["OTHER"], 4).value)
+            self.assertIsNone(status.cell(lookup_rows["OTHER"], 6).value)
+            self.assertEqual(status.cell(lookup_rows["OTHER"], 7).value, "X")
+            self.assertEqual([status.cell(first - 1, column).value for column in range(1, 8)],
+                             ["Activity Name", "Status", "Activity ID", "Piping", "Hangers",
+                              "Valves", "Additional Material"])
+            self.assertEqual(status.max_column, 7)
             self.assertIsNone(status.freeze_panes)
             self.assertIn(status.cell(first, 3).value, {"CANCEL", "BOQ1"})
             self.assertLess(status.row_dimensions[lookup_rows["ENGPO"]].height, 30)
@@ -340,11 +593,12 @@ class ScheduleTests(unittest.TestCase):
             status.cell(review_row, 6, "X")
             status.cell(lookup_rows["ENGPO"], 4).value = None
             self.assertEqual(status.cell(review_row, 2).value,
-                             f'=IF(COUNTIF(D{review_row}:F{review_row},"X")>0,"Manually approved","NEEDS YOUR REVIEW")')
+                             f'=IF(COUNTIF(D{review_row}:G{review_row},"X")>0,"Manually approved","NEEDS YOUR REVIEW")')
             check.save(report["output"])
             check.close()
             regenerated = process_workbook(source, overwrite=True)
-            self.assertEqual(regenerated["counts"], {"Piping": 1, "Hangers": 2, "Valves": 1, "ALL": 3})
+            self.assertEqual(regenerated["counts"], {"Piping": 1, "Hangers": 2, "Valves": 1,
+                                                     "Additional Material": 1, "ALL": 4})
             self.assertEqual([item["activity_id"] for item in regenerated["excluded"]], ["CANCEL"])
             accepted = openpyxl.load_workbook(regenerated["output"])
             marks = read_status_marks(accepted, "Sheet")
